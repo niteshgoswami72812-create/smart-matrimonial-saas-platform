@@ -1,9 +1,9 @@
-
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import api from "./api";
 import "./App.css";
 import Dashboard from "./Dashboard";
+import SuperAdminDashboard from "./SuperAdminDashboard";
 import AIChatbot from "./AIChatbot";
 
 const emptyProfile = {
@@ -71,15 +71,29 @@ function App() {
     const accountResponse = await api.get("/api/profiles/me/");
     const account = accountResponse.data?.profile ?? accountResponse.data;
 
-    // Read the logged-in user's role from the backend
+    // Read and normalize the logged-in user's role from the backend.
     const role = account.role ?? account.user_profile?.role ?? "";
-    setUserRole(String(role).trim().toLowerCase());
+    const normalizedRole = String(role)
+      .trim()
+      .toLowerCase()
+      .replace(/-/g, "_");
+
+    setUserRole(normalizedRole);
 
     const currentUsername = account.username || fallbackUsername;
 
     if (currentUsername) {
       setUsername(currentUsername);
       localStorage.setItem("username", currentUsername);
+    }
+
+    // Super Admin does not need a member matrimonial profile.
+    // Verify Super Admin access before opening the admin dashboard.
+    if (normalizedRole === "super_admin") {
+      await api.get("/api/accounts/super-admin/dashboard/");
+      setScreen("super-admin-dashboard");
+      setMessage("");
+      return;
     }
 
     try {
@@ -355,6 +369,17 @@ function App() {
     );
   }
 
+  // SUPER ADMIN DASHBOARD
+  if (screen === "super-admin-dashboard") {
+    return (
+      <SuperAdminDashboard
+        username={username}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  // NORMAL MEMBER DASHBOARD
   if (screen === "dashboard") {
     return (
       <>
