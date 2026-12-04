@@ -1,5 +1,5 @@
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from uuid import uuid4
 from datetime import timedelta
 from io import BytesIO
@@ -32,7 +32,13 @@ from reportlab.platypus import (
 )
 
 from .permissions import IsSuperAdmin, IsHost, IsEndUser
-from .models import Payment, Subscription, SubscriptionPlan
+from .models import (
+    Payment,
+    Subscription,
+    SubscriptionPlan,
+    UserProfile,
+    Tenant,
+)
 from .serializers import SignupSerializer
 from .tenant_utils import get_user_tenant
 
@@ -47,17 +53,53 @@ def super_admin_dashboard(request):
     return Response({
         "message": "Super Admin access granted",
         "role": request.user.user_profile.role,
-    })
 
+        "stats": {
+            "total_users": UserProfile.objects.filter(
+                role="end_user"
+            ).count(),
+
+            "total_hosts": UserProfile.objects.filter(
+                role="host"
+            ).count(),
+
+            "total_tenants": Tenant.objects.count(),
+
+            "total_subscriptions": Subscription.objects.count(),
+
+            "active_subscriptions": Subscription.objects.filter(
+                status="active"
+            ).count(),
+
+            "total_payments": Payment.objects.count(),
+
+            "successful_payments": Payment.objects.filter(
+                status="paid"
+            ).count(),
+        }
+    })
 
 @api_view(["GET"])
-@permission_classes([IsHost])
-def host_dashboard(request):
-    return Response({
-        "message": "Host access granted",
-        "role": request.user.user_profile.role,
-    })
+@permission_classes([IsSuperAdmin])
+def super_admin_users(request):
+    users = UserProfile.objects.filter(
+        role="end_user"
+    ).select_related("user", "tenant").order_by("-id")
 
+    data = []
+
+    for profile in users:
+        data.append({
+            "id": profile.id,
+            "user_id": profile.user.id,
+            "username": profile.user.username,
+            "email": profile.user.email,
+            "is_active": profile.user.is_active,
+            "date_joined": profile.user.date_joined,
+            "tenant": profile.tenant.name if profile.tenant else None,
+        })
+
+    return Response(data)
 
 @api_view(["GET"])
 @permission_classes([IsEndUser])
@@ -195,6 +237,165 @@ def update_subscription_status(request, subscription_id):
         ),
         "plan": subscription.plan.name,
         "status": subscription.status,
+    })
+
+@api_view(["PATCH"])
+@permission_classes([IsSuperAdmin])
+def edit_subscription(request, subscription_id):
+
+    from django.utils.dateparse import parse_date
+
+    try:
+        subscription = (
+            Subscription.objects
+            .select_related("tenant", "plan", "user")
+            .get(id=subscription_id)
+        )
+
+    except Subscription.DoesNotExist:
+        return Response(
+            {"error": "Subscription not found."},
+            status=404,
+        )
+
+    allowed_statuses = [
+        "pending",
+        "active",
+        "expired",
+        "cancelled",
+    ]
+
+    updated_fields = []
+
+    # Update status
+    if "status" in request.data:
+
+        new_status = request.data.get("status")
+
+        if new_status not in allowed_statuses:
+            return Response(
+                {
+                    "error": "Invalid status.",
+                    "allowed_statuses": allowed_statuses,
+                },
+                status=400,
+            )
+
+        subscription.status = new_status
+        updated_fields.append("status")
+
+    # Update subscription plan
+    if "plan_id" in request.data:
+
+        try:
+            plan_id = int(request.data.get("plan_id"))
+
+        except (TypeError, ValueError):
+            return Response(
+                {"error": "A valid plan_id is required."},
+                status=400,
+            )
+
+        plan = SubscriptionPlan.objects.filter(
+            id=plan_id
+        ).first()
+
+        if not plan:
+            return Response(
+                {"error": "Subscription plan not found."},
+                status=404,
+            )
+
+        subscription.plan = plan
+        updated_fields.append("plan")
+
+    # Update start date
+    if "start_date" in request.data:
+
+        raw_start_date = request.data.get("start_date")
+
+        start_date = (
+            parse_date(str(raw_start_date))
+            if raw_start_date is not None else None
+        )
+
+        if not start_date:
+            return Response(
+                {"error": "Invalid start_date. Use YYYY-MM-DD format."},
+                status=400,
+            )
+
+        subscription.start_date = start_date
+        updated_fields.append("start_date")
+
+    # Update end date
+    if "end_date" in request.data:
+
+        raw_end_date = request.data.get("end_date")
+
+        end_date = (
+            parse_date(str(raw_end_date))
+            if raw_end_date is not None else None
+        )
+
+        if not end_date:
+            return Response(
+                {"error": "Invalid end_date. Use YYYY-MM-DD format."},
+                status=400,
+            )
+
+        subscription.end_date = end_date
+        updated_fields.append("end_date")
+
+    if not updated_fields:
+        return Response(
+            {
+                "error": "Provide at least one field to update.",
+                "editable_fields": [
+                    "plan_id",
+                    "status",
+                    "start_date",
+                    "end_date",
+                ],
+            },
+            status=400,
+        )
+
+    if subscription.end_date < subscription.start_date:
+        return Response(
+            {"error": "End date cannot be earlier than start date."},
+            status=400,
+        )
+
+    updated_fields.append("updated_at")
+
+    subscription.save(
+        update_fields=updated_fields
+    )
+
+    return Response({
+        "message": "Subscription updated successfully.",
+
+        "id": subscription.id,
+
+        "user": (
+            subscription.user.username
+            if subscription.user else None
+        ),
+
+        "tenant": (
+            subscription.tenant.name
+            if subscription.tenant else None
+        ),
+
+        "plan_id": subscription.plan_id,
+        "plan": subscription.plan.name,
+        "price": str(subscription.plan.price),
+        "max_profiles": subscription.plan.max_profiles,
+
+        "status": subscription.status,
+        "start_date": subscription.start_date,
+        "end_date": subscription.end_date,
     })
 
 
@@ -1074,3 +1275,207 @@ def resend_payment_receipt_email(request, payment_id):
         },
         status=502,
     )
+
+
+# =========================================================
+# SUPER ADMIN - ADDITIONAL MANAGEMENT APIs
+# =========================================================
+
+@api_view(["GET"])
+@permission_classes([IsSuperAdmin])
+def super_admin_auth_users(request):
+    from django.contrib.auth.models import User
+
+    users = User.objects.prefetch_related(
+        "groups"
+    ).order_by("-id")
+
+    data = []
+
+    for user in users:
+        data.append({
+            "id": user.id,
+            "username": user.username,
+            "email": user.email,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "is_active": user.is_active,
+            "is_staff": user.is_staff,
+            "is_superuser": user.is_superuser,
+            "date_joined": user.date_joined,
+            "last_login": user.last_login,
+            "groups": [
+                group.name for group in user.groups.all()
+            ],
+        })
+
+    return Response(data)
+
+
+@api_view(["GET"])
+@permission_classes([IsSuperAdmin])
+def super_admin_user_profiles(request):
+    profiles = UserProfile.objects.select_related(
+        "user", "tenant"
+    ).order_by("-id")
+
+    data = []
+
+    for profile in profiles:
+        data.append({
+            "id": profile.id,
+            "user_id": profile.user_id,
+            "username": profile.user.username,
+            "email": profile.user.email,
+            "role": profile.role,
+            "role_label": profile.get_role_display(),
+            "tenant": (
+                profile.tenant.name
+                if profile.tenant else None
+            ),
+            "is_active": profile.user.is_active,
+            "created_at": profile.created_at,
+        })
+
+    return Response(data)
+
+
+@api_view(["GET"])
+@permission_classes([IsSuperAdmin])
+def super_admin_tenants(request):
+    tenants = Tenant.objects.all().order_by("-id")
+
+    data = []
+
+    for tenant in tenants:
+        data.append({
+            "id": tenant.id,
+            "name": tenant.name,
+            "slug": tenant.slug,
+            "contact_email": tenant.contact_email,
+            "is_active": tenant.is_active,
+            "created_at": tenant.created_at,
+        })
+
+    return Response(data)
+
+
+@api_view(["GET"])
+@permission_classes([IsSuperAdmin])
+def super_admin_subscription_plans(request):
+    plans = SubscriptionPlan.objects.all().order_by("id")
+
+    data = []
+
+    for plan in plans:
+        data.append({
+            "id": plan.id,
+            "name": plan.name,
+            "price": str(plan.price),
+            "duration_days": plan.duration_days,
+            "max_profiles": plan.max_profiles,
+            "is_active": plan.is_active,
+            "created_at": plan.created_at,
+        })
+
+    return Response(data)
+
+
+@api_view(["PATCH"])
+@permission_classes([IsSuperAdmin])
+def update_subscription_plan_price(request, plan_id):
+
+    raw_price = request.data.get("price")
+
+    if raw_price is None:
+        return Response(
+            {"error": "Price is required."},
+            status=400,
+        )
+
+    try:
+        new_price = Decimal(str(raw_price))
+
+    except (InvalidOperation, TypeError, ValueError):
+        return Response(
+            {"error": "Enter a valid price."},
+            status=400,
+        )
+
+    if not new_price.is_finite():
+        return Response(
+            {"error": "Enter a valid finite price."},
+            status=400,
+        )
+
+    if new_price < Decimal("0"):
+        return Response(
+            {"error": "Price cannot be negative."},
+            status=400,
+        )
+
+    if new_price.as_tuple().exponent < -2:
+        return Response(
+            {"error": "Price can have maximum 2 decimal places."},
+            status=400,
+        )
+
+    if new_price > Decimal("99999999.99"):
+        return Response(
+            {"error": "Price exceeds the maximum allowed amount."},
+            status=400,
+        )
+
+    try:
+        plan = SubscriptionPlan.objects.get(id=plan_id)
+
+    except SubscriptionPlan.DoesNotExist:
+        return Response(
+            {"error": "Subscription plan not found."},
+            status=404,
+        )
+
+    plan.price = new_price
+    plan.save(update_fields=["price", "updated_at"])
+
+    return Response({
+        "message": "Subscription plan price updated successfully.",
+        "id": plan.id,
+        "name": plan.name,
+        "price": str(plan.price),
+        "duration_days": plan.duration_days,
+        "max_profiles": plan.max_profiles,
+        "is_active": plan.is_active,
+    })
+
+
+@api_view(["GET"])
+@permission_classes([IsSuperAdmin])
+def super_admin_groups(request):
+    from django.contrib.auth.models import Group
+
+    groups = Group.objects.prefetch_related(
+        "permissions__content_type"
+    ).order_by("name")
+
+    data = []
+
+    for group in groups:
+        permissions = []
+
+        for permission in group.permissions.all():
+            permissions.append({
+                "id": permission.id,
+                "name": permission.name,
+                "codename": permission.codename,
+                "app_label": permission.content_type.app_label,
+            })
+
+        data.append({
+            "id": group.id,
+            "name": group.name,
+            "permissions_count": len(permissions),
+            "permissions": permissions,
+        })
+
+    return Response(data)
